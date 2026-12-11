@@ -2,6 +2,7 @@
 """Fail-closed Schema 7 overlay and simulator validation for upstream syncs."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -201,6 +202,49 @@ def simulator_build_options(device_id, result_dir):
             "DEVELOPMENT_TEAM=", "PROVISIONING_PROFILE_SPECIFIER=", "PROVISIONING_PROFILE="]
 
 
+def simulator_template(devices):
+    for runtime, group in devices["devices"].items():
+        if not runtime.startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
+            continue
+        for device in group:
+            if (device.get("isAvailable") and device["name"].startswith("iPhone")
+                    and device.get("deviceTypeIdentifier")):
+                return runtime, device["deviceTypeIdentifier"]
+    raise ValidationError("No available iPhone simulator template")
+
+
+@contextmanager
+def validation_simulator(root, result_dir):
+    inventory = command(root, "xcrun", "simctl", "list", "devices", "available", "-j").stdout
+    (result_dir / "simulators-before.json").write_text(inventory, encoding="utf-8")
+    runtime, device_type = simulator_template(json.loads(inventory))
+    # Keep the installed runtime/type, but never reuse a pre-existing device's
+    # app data, test sessions, or boot state. Only this owned device is removed.
+    device_id = command(root, "xcrun", "simctl", "create", result_dir.name,
+                        device_type, runtime).stdout.strip()
+    if not re.fullmatch(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", device_id):
+        raise ValidationError("simctl create did not return a simulator UUID")
+    metadata = {"device_id": device_id, "runtime": runtime, "device_type": device_type}
+    (result_dir / "simulator.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    try:
+        print(f"Booting isolated validation simulator: {metadata}", flush=True)
+        with (result_dir / "simulator-boot.log").open("w", encoding="utf-8") as log:
+            boot = subprocess.run(["xcrun", "simctl", "bootstatus", device_id, "-b"],
+                                  cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=300)
+        if boot.returncode:
+            raise ValidationError(f"Validation simulator boot failed ({boot.returncode})")
+        yield device_id
+    finally:
+        for action in ("shutdown", "delete"):
+            try:
+                result = subprocess.run(["xcrun", "simctl", action, device_id], cwd=root,
+                                        capture_output=True, text=True, timeout=60)
+                if result.returncode:
+                    print(f"Simulator cleanup warning ({action}): {result.stderr}", flush=True)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(f"Simulator cleanup warning ({action}): {exc}", flush=True)
+
+
 def validate(root, build=False):
     if sys.platform != "darwin":
         raise ValidationError("Simulator Xcode validation requires the GitHub macOS runner")
@@ -209,15 +253,15 @@ def validate(root, build=False):
     expected_xcode = xcode_path(root)
     if command(root, "xcode-select", "-p").stdout.strip() != expected_xcode:
         raise ValidationError("Validation must use the same Xcode as the release build")
-    devices = json.loads(command(root, "xcrun", "simctl", "list", "devices", "available", "-j").stdout)
-    iphones = [d["udid"] for group in devices["devices"].values() for d in group
-               if d.get("isAvailable", False) and d["name"].startswith("iPhone")]
-    if not iphones:
-        raise ValidationError("No available iPhone simulator")
     out = root / "artifacts"
     out.mkdir(exist_ok=True)
     result_dir = Path(tempfile.mkdtemp(prefix="replay-validation-", dir=out))
-    common = simulator_build_options(iphones[0], result_dir)
+    with validation_simulator(root, result_dir) as device_id:
+        validate_suites(root, config, expected_xcode, device_id, result_dir)
+
+
+def validate_suites(root, config, expected_xcode, device_id, result_dir):
+    common = simulator_build_options(device_id, result_dir)
     suites = [
         ("NightscoutReplayValidation", "export", ["NightscoutServiceKitTests/ReplayCaptureTestCase"], 2),
         ("ReplayCoreRegression", "dose-math", ["LoopKitTests/" + name for name in DOSE_MATH_CLASSES], 57),
@@ -255,7 +299,7 @@ def main():
             validate(ROOT, build=args.action == "validate-build")
         else:
             prepare(ROOT, apply=args.action == "apply", require_applied=args.action == "verify-applied")
-    except (ValidationError, OSError, ValueError, KeyError) as exc:
+    except (ValidationError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
         print(f"Replay validation stopped: {exc}", file=sys.stderr)
         return 1
     return 0

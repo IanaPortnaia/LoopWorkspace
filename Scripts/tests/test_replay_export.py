@@ -1,6 +1,7 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import replay_export as replay
+import replay_validation_diagnostics as diagnostics
 
 
 class ReplayGuardTests(unittest.TestCase):
@@ -156,6 +158,33 @@ class ReplayGuardTests(unittest.TestCase):
         replay.patch_bytes(replay.ROOT, config)
         replay.verify_build_hook(replay.ROOT)
 
+    def test_real_validation_runner_matches_upstream_build_runners(self):
+        def runner(filename, job):
+            source = (replay.ROOT / ".github/workflows" / filename).read_text(encoding="utf-8")
+            block = re.search(r"(?ms)^  " + re.escape(job) + r":\n(.*?)(?=^  [\w-]+:|\Z)", source)
+            self.assertIsNotNone(block, f"Missing workflow job: {filename}/{job}")
+            labels = re.findall(r"(?m)^    runs-on: (.+)$", block.group(1))
+            self.assertEqual(len(labels), 1, f"Review runner configuration: {filename}/{job}")
+            return labels[0]
+
+        validation = runner("validate_replay_export.yml", "validate")
+        for name in replay.WORKFLOWS:
+            self.assertEqual(validation, runner(name, "build"), f"Validation runner differs from {name}")
+
+    def test_real_dosing_test_overlay_preserves_upstream_timeouts(self):
+        config = replay.manifest(replay.ROOT)
+        _, data = replay.patch_bytes(replay.ROOT, config)
+        blocks = re.split(rb"(?=^diff --git )", data, flags=re.MULTILINE)
+        selected = [b for b in blocks if b.startswith(
+            b"diff --git a/Loop/LoopTests/Managers/LoopDataManagerDosingTests.swift ")]
+        self.assertEqual(len(selected), 1)
+        changes = [line for line in selected[0].splitlines()
+                   if line.startswith((b"+", b"-")) and not line.startswith((b"+++", b"---"))]
+        self.assertEqual(changes, [
+            b"+            XCTAssertNotNil(dosingDecisionStore.dosingDecisions[0].replayPredictionEffects)",
+            b"+            XCTAssertNotNil(dosingDecisionStore.dosingDecisions[0].replayPredictionEffects?.prediction)",
+        ])
+
     def test_real_dose_selectors_name_classes_not_the_source_file(self):
         replay.verify_dose_test_selectors(replay.ROOT)
 
@@ -175,6 +204,64 @@ class ReplayGuardTests(unittest.TestCase):
         self.assertNotIn("CODE_SIGNING_ALLOWED=NO", args)
         self.assertFalse(any(arg.startswith("CODE_SIGN_ENTITLEMENTS=") for arg in args))
         self.assertNotIn("-allowProvisioningUpdates", args)
+
+    def simulator_inventory(self):
+        return {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+            {"name": "iPhone 18 Pro", "isAvailable": True,
+             "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro"}]}}
+
+    def test_simulator_template_requires_available_ios_iphone_with_type(self):
+        inventory = self.simulator_inventory()
+        runtime, device_type = replay.simulator_template(inventory)
+        self.assertTrue(runtime.endswith("iOS-27-0"))
+        self.assertTrue(device_type.endswith("iPhone-18-Pro"))
+        device = inventory["devices"][runtime][0]
+        for field, value in [("isAvailable", False), ("name", "iPad"), ("deviceTypeIdentifier", "")]:
+            invalid = {"devices": {runtime: [dict(device, **{field: value})]}}
+            with self.subTest(field=field), self.assertRaises(replay.ValidationError):
+                replay.simulator_template(invalid)
+        with self.assertRaises(replay.ValidationError):
+            replay.simulator_template({"devices": {"non-ios-runtime": [device]}})
+
+    def test_owned_simulator_is_booted_and_cleaned_even_after_test_failure(self):
+        device_id = "D8FA6D74-9CA6-4DC3-AB5E-2B26F8815A34"
+        with patch.object(replay, "command", side_effect=[
+                self.result(stdout=json.dumps(self.simulator_inventory())), self.result(stdout=device_id)]), \
+             patch.object(replay.subprocess, "run", return_value=self.result()) as run:
+            with self.assertRaisesRegex(replay.ValidationError, "test failure"):
+                with replay.validation_simulator(self.root, self.root) as selected:
+                    self.assertEqual(selected, device_id)
+                    raise replay.ValidationError("test failure")
+        self.assertEqual([call.args[0][2] for call in run.call_args_list], ["bootstatus", "shutdown", "delete"])
+        self.assertTrue(all(device_id in call.args[0] for call in run.call_args_list))
+        self.assertFalse((self.root / "validation.json").exists())
+
+    def test_simulator_boot_failure_does_not_run_tests(self):
+        device_id = "D8FA6D74-9CA6-4DC3-AB5E-2B26F8815A34"
+        with patch.object(replay, "command", side_effect=[
+                self.result(stdout=json.dumps(self.simulator_inventory())), self.result(stdout=device_id)]), \
+             patch.object(replay.subprocess, "run", side_effect=[self.result(1), self.result(), self.result()]):
+            with self.assertRaisesRegex(replay.ValidationError, "boot failed"):
+                with replay.validation_simulator(self.root, self.root):
+                    self.fail("Tests must not run after boot failure")
+
+    def test_native_session_failure_cannot_create_validation_receipt(self):
+        with patch.object(replay, "run_xcode", side_effect=replay.ValidationError("runner timeout")), \
+             patch.object(replay, "command") as cmd:
+            with self.assertRaisesRegex(replay.ValidationError, "runner timeout"):
+                replay.validate_suites(self.root, self.config, "Xcode", "simulator", self.root)
+        cmd.assert_not_called()
+        self.assertFalse((self.root / "validation.json").exists())
+
+    def test_diagnostics_record_failure_without_fabricating_success(self):
+        output = self.root / "diagnostic.json"
+        with patch.object(diagnostics.subprocess, "run", return_value=self.result(65, stderr="timeout")):
+            diagnostics.capture(["xcrun", "xcresulttool"], output)
+        self.assertEqual(json.loads(output.read_text())["returncode"], 65)
+        with patch.object(diagnostics.subprocess, "run", side_effect=subprocess.TimeoutExpired("xcrun", 90)):
+            diagnostics.capture(["xcrun"], output)
+        self.assertIn("error", json.loads(output.read_text()))
+        self.assertFalse((self.root / "validation.json").exists())
 
 
 if __name__ == "__main__":

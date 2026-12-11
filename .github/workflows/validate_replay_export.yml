@@ -2,12 +2,18 @@ name: Validate Replay Export
 
 on:
   workflow_dispatch:
+    inputs:
+      diagnostic_run_id:
+        description: Optional previous validation run whose result bundles need diagnostics
+        required: false
+        type: string
   pull_request:
   push:
     branches: [main]
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   static:
@@ -27,7 +33,7 @@ jobs:
   validate:
     name: Compile and test without distribution signing
     needs: static
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
@@ -35,8 +41,33 @@ jobs:
           submodules: recursive
       - name: Select the same Xcode as both upstream build workflows
         run: sudo xcode-select --switch "$(python3 Scripts/replay_export.py xcode-path)"
+      - name: Download previous result bundles for diagnosis
+        if: github.event_name == 'workflow_dispatch' && inputs.diagnostic_run_id != ''
+        uses: actions/download-artifact@v6
+        with:
+          name: replay-validation
+          run-id: ${{ inputs.diagnostic_run_id }}
+          github-token: ${{ github.token }}
+          path: prior-validation
+      - name: Decode previous failure before rerunning validation
+        if: github.event_name == 'workflow_dispatch' && inputs.diagnostic_run_id != ''
+        timeout-minutes: 10
+        run: python3 Scripts/replay_validation_diagnostics.py prior-validation
+      - name: Upload previous-run diagnostics separately
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.diagnostic_run_id != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: prior-validation-diagnostics
+          if-no-files-found: warn
+          path: |
+            prior-validation/**/*.diagnostics
+            prior-validation/diagnostic-*.json
       - name: Apply and validate Schema 7
         run: python3 Scripts/replay_export.py validate
+      - name: Export test-session diagnostics even on failure
+        if: always()
+        timeout-minutes: 15
+        run: python3 Scripts/replay_validation_diagnostics.py artifacts
       - name: Upload validation summaries
         if: always()
         uses: actions/upload-artifact@v6
@@ -46,3 +77,7 @@ jobs:
           path: |
             artifacts/replay-validation-*/*.xcresult
             artifacts/replay-validation-*/validation.json
+            artifacts/replay-validation-*/*.json
+            artifacts/replay-validation-*/*.log
+            artifacts/replay-validation-*/*.diagnostics
+            artifacts/diagnostic-*.json
