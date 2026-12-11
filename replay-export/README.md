@@ -68,6 +68,22 @@ records the newly reviewed upstream target. Only a successful native workflow
 receipt for this revision establishes validation of the new target; static
 patch checks alone do not authorize a release build.
 
+The first native run on this target (48765497768) applied the patch and reported
+all 76 selected tests passing, but Xcode failed the Loop test session with
+"The test runner timed out while preparing to run tests." The final standalone
+simulator build was not reached. Earlier simulator service-hub connection errors
+were also logged; they do not establish the timeout's root cause. This run is
+failed validation, not a successful receipt.
+
+Validation now creates and boots its own disposable simulator using an installed
+iPhone runtime/type instead of reusing a runner-provided device. Cleanup touches
+only that created UUID. No test timeout, assertion, selector, or failure gate is
+relaxed. Result summaries and diagnostic logs are exported even after failure.
+The optional manual workflow input `diagnostic_run_id` also retrieves an earlier
+run's bundles for diagnosis on macOS, with those artifacts kept separate from
+current-run receipts. This is runner isolation and observability, not a proven
+fix for the timeout until native validation succeeds.
+
 ## Local Checks
 
 ```sh
