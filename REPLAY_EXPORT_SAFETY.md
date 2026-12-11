@@ -16,6 +16,13 @@ settings snapshots, bounded diagnostic payloads, and the one-device-status-per-
 upload fix. The primary Nightscout path remains `loop.testingDetails.replayCapture`.
 The obsolete Schema 5 patch is archived outside `patches/`.
 
+The v3.14.13 maintenance update removes only obsolete one-to-five-second
+dosing-test timeout edits, preserving the upstream ten-second waits and both
+replay assertions. The production overlay and all protected core-file hashes
+remain unchanged. Standalone validation now uses upstream's `xcode-27` runner
+and selected Xcode 27.1. A new native validation receipt is required before
+building this revision; the historical v3.14.8 result is not reused as proof.
+
 No new changes to Loop prediction, recommendation, targets, insulin response,
 delivery limits, dose enactment or pump/CGM settings are introduced by this
 packaging migration. The upstream release itself includes pump connectivity and

@@ -1,6 +1,7 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -155,6 +156,33 @@ class ReplayGuardTests(unittest.TestCase):
         config = replay.manifest(replay.ROOT)
         replay.patch_bytes(replay.ROOT, config)
         replay.verify_build_hook(replay.ROOT)
+
+    def test_real_validation_runner_matches_upstream_build_runners(self):
+        def runner(filename, job):
+            source = (replay.ROOT / ".github/workflows" / filename).read_text(encoding="utf-8")
+            block = re.search(r"(?ms)^  " + re.escape(job) + r":\n(.*?)(?=^  [\w-]+:|\Z)", source)
+            self.assertIsNotNone(block, f"Missing workflow job: {filename}/{job}")
+            labels = re.findall(r"(?m)^    runs-on: (.+)$", block.group(1))
+            self.assertEqual(len(labels), 1, f"Review runner configuration: {filename}/{job}")
+            return labels[0]
+
+        validation = runner("validate_replay_export.yml", "validate")
+        for name in replay.WORKFLOWS:
+            self.assertEqual(validation, runner(name, "build"), f"Validation runner differs from {name}")
+
+    def test_real_dosing_test_overlay_preserves_upstream_timeouts(self):
+        config = replay.manifest(replay.ROOT)
+        _, data = replay.patch_bytes(replay.ROOT, config)
+        blocks = re.split(rb"(?=^diff --git )", data, flags=re.MULTILINE)
+        selected = [b for b in blocks if b.startswith(
+            b"diff --git a/Loop/LoopTests/Managers/LoopDataManagerDosingTests.swift ")]
+        self.assertEqual(len(selected), 1)
+        changes = [line for line in selected[0].splitlines()
+                   if line.startswith((b"+", b"-")) and not line.startswith((b"+++", b"---"))]
+        self.assertEqual(changes, [
+            b"+            XCTAssertNotNil(dosingDecisionStore.dosingDecisions[0].replayPredictionEffects)",
+            b"+            XCTAssertNotNil(dosingDecisionStore.dosingDecisions[0].replayPredictionEffects?.prediction)",
+        ])
 
     def test_real_dose_selectors_name_classes_not_the_source_file(self):
         replay.verify_dose_test_selectors(replay.ROOT)

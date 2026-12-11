@@ -11,8 +11,9 @@ After this integration is merged, use the fork's **main** branch:
 1. Use GitHub's **Sync fork / Update branch**, preserving local commits. Never
    choose a discard/reset option that removes the customization commits.
 2. Let **Validate Replay Export** finish successfully for the updated commit.
-3. Run **Build Loop Manual** from **main**. The automatic upstream build uses
-   the same customization and mandatory validation gate.
+3. Run **Build Loop** from **main**. Upstream now combines manual and scheduled
+   builds in this workflow; the old **Phasing Out** workflow is not the normal
+   entry point. The build retains the customization and mandatory validation gate.
 4. After installing a new app, check that Schema 7 captures, source settings,
    carb statuses and prediction components continue to arrive in Nightscout.
 
@@ -46,7 +47,26 @@ disable the guard or build without the export to bypass such a failure.
 
 The upstream manual/automatic build workflows are intentionally unmodified.
 Their Xcode path is read by validation, not copied into a separate pinned version.
-Both must select the same Xcode. At integration time this is Xcode 26.5.
+Both must select the same Xcode. The original integration used Xcode 26.5;
+the reviewed v3.14.13 update selects Xcode 27.1 on `xcode-27`. Standalone native
+validation uses the same runner label. Guard tests reject runner-label drift.
+
+## v3.14.13 Compatibility Maintenance
+
+Upstream Loop commit `691afb313b34fa40bc13b2aff26db6cc3f9721c5` increased ten
+dosing-test timeouts from one to ten seconds. The previous replay patch tried
+to increase those same one-second waits to five seconds, so applying it to the
+updated source failed before compilation. The obsolete timeout hunks are now
+removed. The two replay-persistence assertions remain, and upstream's ten-second
+timeouts are preserved unchanged.
+
+The patch has been regenerated against the v3.14.13 submodule pins. All eight
+protected core-file blob IDs and the production export changes are unchanged.
+No dose-math, delivery, profile, or safety behavior is modified by this repair.
+The manifest retains the historical tested v3.14.8 baseline and separately
+records the newly reviewed upstream target. Only a successful native workflow
+receipt for this revision establishes validation of the new target; static
+patch checks alone do not authorize a release build.
 
 ## Local Checks
 
