@@ -4,7 +4,6 @@ on:
   workflow_dispatch:
 
 env:
-  GH_PAT: ${{ secrets.GH_PAT }}
   UPSTREAM_REPO: LoopKit/LoopWorkspace
   UPSTREAM_BRANCH: ${{ github.ref_name }} # branch on upstream repository to sync from (replace with specific branch name if needed)
   TARGET_BRANCH: ${{ github.ref_name }} # target branch on fork to be kept in sync
@@ -20,12 +19,15 @@ jobs:
     outputs:
       NEW_COMMITS: ${{ steps.sync.outputs.has_new_commits }}
       IS_SECOND_IN_MONTH: ${{ steps.date-check.outputs.is_second_instance }}
+      BUILD_SHA: ${{ steps.revision.outputs.BUILD_SHA }}
 
     # Check GH_PAT, sync repository, check day in month
     steps:
 
       - name: Access
         id: workflow-permission
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
         run: |
           # Validate Access Token
           
@@ -133,6 +135,19 @@ jobs:
           echo "If you want to enable automatic builds and updates for your Loop, please follow the instructions \
                 under the following path <code>LoopWorkspace/fastlane/testflight.md</code>." >> $GITHUB_STEP_SUMMARY
 
+      - name: Pin the workspace before requesting a Mac
+        id: revision
+        env:
+          SYNCED: ${{ steps.sync.outputs.has_new_commits }}
+        run: |
+          sha="$GITHUB_SHA"
+          if [[ "$SYNCED" == true ]]; then
+            sha=$(git rev-parse --verify "refs/heads/$TARGET_BRANCH^{commit}")
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "BUILD_SHA=$sha" >> "$GITHUB_OUTPUT"
+          echo "Building workspace commit: $sha"
+
       # Set a logic flag if this is the second instance of this day-of-week in this month
       - name: Check if this is the second time this day-of-week happens this month
         id: date-check
@@ -145,31 +160,23 @@ jobs:
             echo "is_second_instance=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # Checks if Distribution certificate is present and valid, optionally nukes and
-  # creates new certs if the repository variable ENABLE_NUKE_CERTS == 'true'
-  # only run if a build is planned
-  check_certs:
-      needs: [check_status]
-      name: Check certificates
-      uses: ./.github/workflows/create_certs.yml
-      secrets: inherit
-      if: |
-        github.event_name == 'workflow_dispatch' ||
-          (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-          (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
-
-  # Builds Loop
-  build:
-    name: Build
-    needs: [check_certs, check_status]
-    runs-on: xcode-27
-    permissions:
-      contents: write
-    if:
-      | # builds with manual start; if scheduled: once a month or when new commits are found
+  # Only check private Match storage when a build is due. This job is Linux-only.
+  signing_access:
+    needs: check_status
+    if: |
       github.event_name == 'workflow_dispatch' ||
         (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-        (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
+        (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true')
+    uses: ./.github/workflows/validate_signing_access.yml
+    secrets:
+      GH_PAT: ${{ secrets.GH_PAT }}
+
+  build:
+    name: Build
+    needs: [signing_access, check_status]
+    runs-on: xcode-27
+    permissions:
+      contents: read
     steps:
       - name: Select Xcode version
         run: "sudo xcode-select --switch /Applications/Xcode_27.1.app/Contents/Developer"
@@ -177,9 +184,16 @@ jobs:
       - name: Checkout Repo for building
         uses: actions/checkout@v5
         with:
-          token: ${{ secrets.GH_PAT }}
           submodules: recursive
-          ref: ${{ env.TARGET_BRANCH }}
+          persist-credentials: false
+          ref: ${{ needs.check_status.outputs.BUILD_SHA }}
+
+      - name: Verify pinned workspace and replay guard
+        env:
+          BUILD_SHA: ${{ needs.check_status.outputs.BUILD_SHA }}
+        run: |
+          [[ "$BUILD_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$BUILD_SHA" ]] || exit 1
+          python3 Scripts/replay_export.py check
 
       # Customize Loop: Download and apply patches
       - name: Customize Loop
@@ -208,10 +222,17 @@ jobs:
           # Several patches may be added per submodule.
           # Adding comments (#) may be useful to easily tell the individual patches apart.
 
+      - name: Verify applied Schema 7 overlay
+        run: python3 Scripts/replay_export.py verify-applied
+
+      # Install project dependencies
+      - name: Install Project Dependencies
+        run: bundle install
+
       # Patch Fastlane Match to not print tables
       - name: Patch Match Tables
         run: |
-          TABLE_PRINTER_PATH=$(ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
+          TABLE_PRINTER_PATH=$(bundle exec ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
           if [ -f "$TABLE_PRINTER_PATH" ]; then
             sed -i "" "/puts(Terminal::Table.new(params))/d" "$TABLE_PRINTER_PATH"
           else
@@ -219,13 +240,21 @@ jobs:
             exit 1
           fi
 
-      # Install project dependencies
-      - name: Install Project Dependencies
-        run: bundle install
-
       # Sync the GitHub runner clock with the Windows time server (workaround as suggested in https://github.com/actions/runner/issues/2996)
       - name: Sync clock
         run: sudo sntp -sS time.windows.com
+
+      - name: Validate Fastlane secrets and prepare certificates
+        run: bash Scripts/signing_preflight.sh
+        env:
+          TEAMID: ${{ secrets.TEAMID }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+          FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+          FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          ENABLE_NUKE_CERTS: ${{ vars.ENABLE_NUKE_CERTS }}
+          FORCE_NUKE_CERTS: ${{ vars.FORCE_NUKE_CERTS }}
 
       # Build signed Loop IPA file
       - name: Fastlane Build & Archive

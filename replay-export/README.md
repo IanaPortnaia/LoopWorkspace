@@ -45,11 +45,39 @@ disable the guard or build without the export to bypass such a failure.
 - The obsolete Schema 5 patch is kept outside the active patch directory under
   `replay-export/archive/`. It is never applied on top of Schema 7.
 
-The upstream manual/automatic build workflows are intentionally unmodified.
+The two build workflows share a single-Mac release sequence (see below).
 Their Xcode path is read by validation, not copied into a separate pinned version.
 Both must select the same Xcode. The original integration used Xcode 26.5;
 the reviewed v3.14.13 update selects Xcode 27.1 on `xcode-27`. Standalone native
 validation uses the same runner label. Guard tests reject runner-label drift.
+
+## Single-Mac builds (3.14.15)
+
+The normal Build Loop and legacy Phasing Out entry points retain their original
+triggers. Linux checks access, handles optional sync and pins the run SHA (or
+the local target commit after syncing new commits). Only a due build checks
+private Match-Secrets storage and requests one Mac. The checkout must match the
+pinned SHA. A re-run that performs another upstream sync may select a new SHA.
+
+On that Mac the build verifies the workspace, applies and verifies the Schema 7
+patch, installs dependencies and validates Fastlane secrets and certificates.
+The same scripts are used by standalone maintenance. A read-only Match error
+for an absent or expired identity may proceed to certificate setup. Other
+validation errors stop the build. A fresh certificate status is mandatory;
+a failed Match operation alone never enables revocation. Keep FORCE_NUKE_CERTS
+off unless deliberately replacing distribution credentials for the entire team.
+The existing ENABLE_NUKE_CERTS policy still governs required renewal.
+
+Preflight uses a separate, non-default temporary keychain. Cleanup is required
+before the unchanged Fastlane build lane, which runs the native tests and
+simulator build before distribution signing and archiving. There is no fallback
+or automatic retry. TestFlight upload depends on a successful archive.
+
+Before merging a workflow change, run Validate Replay Export on the exact
+branch (enable it first if disabled). Check all four suite summaries and the
+simulator build receipt. This does not test Apple credentials or release upload:
+the first separately authorized release is the end-to-end signing check.
+Do not use a signed build as a substitute for standalone validation.
 
 ## v3.14.13 Compatibility Maintenance
 
