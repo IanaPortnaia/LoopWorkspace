@@ -112,6 +112,30 @@ run's bundles for diagnosis on macOS, with those artifacts kept separate from
 current-run receipts. This is runner isolation and observability, not a proven
 fix for the timeout until native validation succeeds.
 
+## Diagnosing a stalled native run
+
+The 2026-12-24 validation of PR #7 (51513971106) acquired a Mac but hit
+the two-hour job limit during validation. No native bundle was published.
+Neither a particular hung suite nor an assertion failure could be identified.
+
+The standalone workflow now uploads `replay-progress` **before** attempting
+full diagnostics. Read `progress.jsonl` in order: the Xcode command and
+summary check are separate stages. A command exit alone does not establish
+test coverage. Look for each suite's `verified` count, its summary JSON and
+the final simulator build. During a command, progress is logged every minute.
+The standalone validator saves the last 128 KiB of each Xcode command's
+output on exit. The release lane does not create these log copies.
+
+Xcode wall-clock limits are 30 minutes for the cold export suite, 12 for
+dose math, 6 for persistence, 12 for Loop dosing, and 12 for the simulator
+build. Decoding each summary is capped at 90 seconds. Timeouts fail the run
+without retries or a success receipt. These limits do not change XCTest waits.
+The standalone step has a 90-minute backstop inside a 140-minute job that
+also budgets for checkout, optional prior-run analysis, cleanup and uploads.
+Runner loss can still prevent artifact publication. The existing
+`replay-validation` artifact remains the source for full bundle diagnosis.
+Partial progress never substitutes for the matching `validation.json`.
+
 ## Local Checks
 
 ```sh

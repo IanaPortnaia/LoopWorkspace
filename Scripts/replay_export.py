@@ -3,19 +3,26 @@
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_HOOK = 'sh("python3", "#{GITHUB_WORKSPACE}/Scripts/replay_export.py", "validate-build")'
 WORKFLOWS = ("build_loop.yml", "build_loop_auto.yml")
 DOSE_MATH_CLASSES = ("RecommendTempBasalTests", "RecommendBolusTests")
+# The first suite also compiles the cold workspace. These are command budgets,
+# not XCTest timeouts. Never retry a failed or incomplete test session.
+XCODE_MINUTES = {"export": 30, "dose-math": 12, "persistence": 6, "loop-dosing": 12, "simulator-build": 12}
 LOOP_TESTS = (
     "testForecastFromLiveCaptureInputData", "testFlatAndStable", "testHighAndStable",
     "testHighAndFalling", "testHighAndRisingWithCOB", "testLowAndFallingWithCOB",
@@ -33,8 +40,8 @@ class ValidationError(RuntimeError):
     pass
 
 
-def command(root, *args, check=True):
-    result = subprocess.run(args, cwd=root, capture_output=True, text=True, encoding="utf-8")
+def command(root, *args, check=True, timeout=60):
+    result = subprocess.run(args, cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
     if check and result.returncode:
         raise ValidationError(f"Command failed: {' '.join(args)}\n{result.stdout}{result.stderr}")
     return result
@@ -186,11 +193,78 @@ def verify_dose_test_selectors(root):
             raise ValidationError(f"Required dose test class is missing: {name}")
 
 
-def run_xcode(root, args):
+def record(result_dir, stage, status, **details):
+    event = {"time": datetime.now(timezone.utc).isoformat(), "stage": stage, "status": status, **details}
+    line = json.dumps(event)
+    print("Replay: " + line, flush=True)
+    with (result_dir / "progress.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(line + "\n")
+
+
+@contextmanager
+def phase(result_dir, stage, **details):
+    started = time.monotonic()
+    record(result_dir, stage, "started", **details)
+    try:
+        yield
+    except Exception as exc:
+        status = "timed_out" if isinstance(exc, subprocess.TimeoutExpired) else "failed"
+        record(result_dir, stage, status, elapsed_s=round(time.monotonic() - started, 2),
+               error_type=type(exc).__name__)
+        raise
+    else:
+        record(result_dir, stage, "passed", elapsed_s=round(time.monotonic() - started, 2))
+
+
+def stop_xcode(process):
+    # Only signal the session created for this invocation. Do not kill other
+    # simulators, Xcode services or runner processes.
+    if os.name != "posix":  # Standalone subprocess tests on Windows, never native validation.
+        process.kill()
+        process.wait(timeout=10)
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait(timeout=10)
+
+
+def run_xcode(root, args, result_dir, stage, *, save_tail=False):
+    timeout = XCODE_MINUTES[stage] * 60
     print("Running: " + " ".join(args), flush=True)
-    result = subprocess.run(args, cwd=root)
-    if result.returncode:
-        raise ValidationError(f"Simulator Xcode validation failed ({result.returncode})")
+    with phase(result_dir, stage, timeout_s=timeout), tempfile.TemporaryFile() as log:
+        # A regular file keeps the timeout independent of output and inherited
+        # pipes. Only standalone validation (no signing secrets) saves a tail.
+        started = time.monotonic()
+        process = subprocess.Popen(args, cwd=root, start_new_session=os.name == "posix",
+                                   stdout=log if save_tail else None, stderr=subprocess.STDOUT)
+        try:
+            while True:
+                remaining = timeout - (time.monotonic() - started)
+                try:
+                    code = process.wait(timeout=max(0, min(60, remaining)))
+                    break
+                except subprocess.TimeoutExpired:
+                    elapsed = time.monotonic() - started
+                    if elapsed >= timeout:
+                        raise subprocess.TimeoutExpired(args, timeout) from None
+                    record(result_dir, stage, "running", elapsed_s=round(elapsed))
+        finally:
+            try:
+                if process.poll() is None:
+                    stop_xcode(process)
+            finally:
+                if save_tail:
+                    log.seek(max(0, log.seek(0, os.SEEK_END) - 128 * 1024))
+                    (result_dir / f"{stage}.log").write_bytes(log.read(128 * 1024))
+        if code:
+            raise ValidationError(f"{stage}: simulator Xcode validation failed ({code})")
 
 
 def simulator_build_options(device_id, result_dir):
@@ -215,24 +289,27 @@ def simulator_template(devices):
 
 @contextmanager
 def validation_simulator(root, result_dir):
-    inventory = command(root, "xcrun", "simctl", "list", "devices", "available", "-j").stdout
-    (result_dir / "simulators-before.json").write_text(inventory, encoding="utf-8")
-    runtime, device_type = simulator_template(json.loads(inventory))
+    with phase(result_dir, "simulator-list"):
+        inventory = command(root, "xcrun", "simctl", "list", "devices", "available", "-j").stdout
+        (result_dir / "simulators-before.json").write_text(inventory, encoding="utf-8")
+        runtime, device_type = simulator_template(json.loads(inventory))
     # Keep the installed runtime/type, but never reuse a pre-existing device's
     # app data, test sessions, or boot state. Only this owned device is removed.
-    device_id = command(root, "xcrun", "simctl", "create", result_dir.name,
-                        device_type, runtime).stdout.strip()
-    if not re.fullmatch(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", device_id):
-        raise ValidationError("simctl create did not return a simulator UUID")
-    metadata = {"device_id": device_id, "runtime": runtime, "device_type": device_type}
-    (result_dir / "simulator.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    with phase(result_dir, "simulator-create"):
+        device_id = command(root, "xcrun", "simctl", "create", result_dir.name,
+                            device_type, runtime, timeout=120).stdout.strip()
+        if not re.fullmatch(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", device_id):
+            raise ValidationError("simctl create did not return a simulator UUID")
     try:
-        print(f"Booting isolated validation simulator: {metadata}", flush=True)
-        with (result_dir / "simulator-boot.log").open("w", encoding="utf-8") as log:
-            boot = subprocess.run(["xcrun", "simctl", "bootstatus", device_id, "-b"],
-                                  cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=300)
-        if boot.returncode:
-            raise ValidationError(f"Validation simulator boot failed ({boot.returncode})")
+        with phase(result_dir, "simulator-boot", timeout_s=300):
+            metadata = {"device_id": device_id, "runtime": runtime, "device_type": device_type}
+            (result_dir / "simulator.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+            print(f"Booting isolated validation simulator: {metadata}", flush=True)
+            with (result_dir / "simulator-boot.log").open("w", encoding="utf-8") as log:
+                boot = subprocess.run(["xcrun", "simctl", "bootstatus", device_id, "-b"],
+                                      cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=300)
+            if boot.returncode:
+                raise ValidationError(f"Validation simulator boot failed ({boot.returncode})")
         yield device_id
     finally:
         for action in ("shutdown", "delete"):
@@ -248,19 +325,20 @@ def validation_simulator(root, result_dir):
 def validate(root, build=False):
     if sys.platform != "darwin":
         raise ValidationError("Simulator Xcode validation requires the GitHub macOS runner")
-    config = prepare(root, apply=not build, require_applied=build)
-    verify_dose_test_selectors(root)
-    expected_xcode = xcode_path(root)
-    if command(root, "xcode-select", "-p").stdout.strip() != expected_xcode:
-        raise ValidationError("Validation must use the same Xcode as the release build")
     out = root / "artifacts"
     out.mkdir(exist_ok=True)
     result_dir = Path(tempfile.mkdtemp(prefix="replay-validation-", dir=out))
+    with phase(result_dir, "preflight"):
+        config = prepare(root, apply=not build, require_applied=build)
+        verify_dose_test_selectors(root)
+        expected_xcode = xcode_path(root)
+        if command(root, "xcode-select", "-p").stdout.strip() != expected_xcode:
+            raise ValidationError("Validation must use the same Xcode as the release build")
     with validation_simulator(root, result_dir) as device_id:
-        validate_suites(root, config, expected_xcode, device_id, result_dir)
+        validate_suites(root, config, expected_xcode, device_id, result_dir, save_tail=not build)
 
 
-def validate_suites(root, config, expected_xcode, device_id, result_dir):
+def validate_suites(root, config, expected_xcode, device_id, result_dir, *, save_tail=False):
     common = simulator_build_options(device_id, result_dir)
     suites = [
         ("NightscoutReplayValidation", "export", ["NightscoutServiceKitTests/ReplayCaptureTestCase"], 2),
@@ -274,12 +352,19 @@ def validate_suites(root, config, expected_xcode, device_id, result_dir):
         args = ["xcodebuild", "test", "-scheme", scheme, *common,
                 "-parallel-testing-enabled", "NO", "-resultBundlePath", str(bundle)]
         args.extend("-only-testing:" + test for test in selected)
-        run_xcode(root, args)
-        summary = json.loads(command(root, "xcrun", "xcresulttool", "get", "test-results", "summary",
-                                     "--path", str(bundle)).stdout)
-        assert_test_summary(summary, minimum)
+        run_xcode(root, args, result_dir, label, save_tail=save_tail)
+        with phase(result_dir, f"{label}-summary", timeout_s=90):
+            raw = command(root, "xcrun", "xcresulttool", "get", "test-results", "summary",
+                          "--path", str(bundle), timeout=90).stdout
+            (result_dir / f"{label}-summary.json").write_text(raw, encoding="utf-8")
+            summary = json.loads(raw)
+            if not isinstance(summary, dict):
+                raise ValidationError(f"{label}: expected a test summary object")
+            assert_test_summary(summary, minimum)
+            record(result_dir, label, "verified", passed_tests=summary["passedTests"])
         summaries[label] = summary
-    run_xcode(root, ["xcodebuild", "build", "-scheme", "Loop", *common])
+    run_xcode(root, ["xcodebuild", "build", "-scheme", "Loop", *common], result_dir,
+              "simulator-build", save_tail=save_tail)
     receipt = {"workspace_commit": command(root, "git", "rev-parse", "HEAD").stdout.strip(),
                "patch_sha256": config["patch_sha256"], "xcode": expected_xcode,
                "schema_version": 7, "suites": summaries, "simulator_build_passed": True,
