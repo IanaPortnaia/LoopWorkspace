@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -20,9 +21,15 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD_HOOK = 'sh("python3", "#{GITHUB_WORKSPACE}/Scripts/replay_export.py", "validate-build")'
 WORKFLOWS = ("build_loop.yml", "build_loop_auto.yml")
 DOSE_MATH_CLASSES = ("RecommendTempBasalTests", "RecommendBolusTests")
-# The first suite also compiles the cold workspace. These are command budgets,
-# not XCTest timeouts. Never retry a failed or incomplete test session.
-XCODE_MINUTES = {"export": 30, "dose-math": 12, "persistence": 6, "loop-dosing": 12, "simulator-build": 12}
+# Command budgets, not XCTest timeouts. No failed session is retried.
+XCODE_MINUTES = {
+    "packages": 12, "stock-export-build": 25, "export-build": 25,
+    "core-build": 20, "simulator-build": 12,
+    "export": 8, "dose-math": 12, "persistence": 6, "loop-dosing": 12,
+}
+EXPORT_SCHEME = "NightscoutReplayValidation"
+CORE_SCHEME = "ReplayCoreRegression"
+PACKAGE_LOCK = "LoopWorkspace.xcworkspace/xcshareddata/swiftpm/Package.resolved"
 LOOP_TESTS = (
     "testForecastFromLiveCaptureInputData", "testFlatAndStable", "testHighAndStable",
     "testHighAndFalling", "testHighAndRisingWithCOB", "testLowAndFallingWithCOB",
@@ -158,13 +165,19 @@ def verify_diffs(root, config, state):
             raise ValidationError("Applied changes differ from the reviewed replay overlay")
 
 
-def prepare(root, apply=False, require_applied=False):
+def prepare(root, apply=False, require_applied=False, require_clean=False):
     config = manifest(root)
     path, _ = patch_bytes(root, config)
     verify_build_hook(root)
     verify_upstream(root, config)
     state = overlay_state(root, path)
     verify_diffs(root, config, state)
+    if require_clean:
+        if state != "clean":
+            raise ValidationError("Stock comparison requires unmodified upstream sources")
+        for module in config["upstream_modules"]:
+            if command(root / module, "git", "status", "--porcelain").stdout.strip():
+                raise ValidationError(f"Unclean comparison source: {module}")
     if require_applied and state != "applied":
         raise ValidationError("Build workflow did not apply the required Schema 7 overlay")
     if apply and state == "clean":
@@ -193,7 +206,34 @@ def verify_dose_test_selectors(root):
             raise ValidationError(f"Required dose test class is missing: {name}")
 
 
+def resources(result_dir):
+    if sys.platform != "darwin":
+        return {}
+    try:
+        return {"load_1m_5m_15m": [round(x, 2) for x in os.getloadavg()],
+                "cpus": os.cpu_count(), "free_gib": round(shutil.disk_usage(result_dir).free / 2**30, 2)}
+    except OSError:
+        return {}
+
+
+def log_progress(log):
+    # pread leaves the child's shared write offset untouched. Never stream the
+    # full command, test output or environment into a progress annotation.
+    size = os.fstat(log.fileno()).st_size
+    details = {"log_bytes": size}
+    if size and hasattr(os, "pread"):
+        tail = os.pread(log.fileno(), 16384, max(0, size - 16384))
+        for line in reversed(tail.decode("utf-8", errors="replace").splitlines()):
+            if re.match(r"^(Swift\w+|Compile\w+|Ld|CodeSign|LinkStoryboards|Copy\w*|"
+                        r"Resolve Package Graph|Fetching|Checking out|Test (Suite|Case)|"
+                        r"Testing started|CreateBuildDirectory|Building targets)\b", line):
+                details["activity"] = line[:240]
+                break
+    return details
+
+
 def record(result_dir, stage, status, **details):
+    details.update(resources(result_dir))
     event = {"time": datetime.now(timezone.utc).isoformat(), "stage": stage, "status": status, **details}
     line = json.dumps(event)
     print("Replay: " + line, flush=True)
@@ -248,13 +288,14 @@ def run_xcode(root, args, result_dir, stage, *, save_tail=False):
             while True:
                 remaining = timeout - (time.monotonic() - started)
                 try:
-                    code = process.wait(timeout=max(0, min(60, remaining)))
+                    code = process.wait(timeout=max(0, min(30, remaining)))
                     break
                 except subprocess.TimeoutExpired:
                     elapsed = time.monotonic() - started
                     if elapsed >= timeout:
                         raise subprocess.TimeoutExpired(args, timeout) from None
-                    record(result_dir, stage, "running", elapsed_s=round(elapsed))
+                    record(result_dir, stage, "running", elapsed_s=round(elapsed),
+                           **(log_progress(log) if save_tail else {}))
         finally:
             try:
                 if process.poll() is None:
@@ -267,11 +308,13 @@ def run_xcode(root, args, result_dir, stage, *, save_tail=False):
             raise ValidationError(f"{stage}: simulator Xcode validation failed ({code})")
 
 
-def simulator_build_options(device_id, result_dir):
+def simulator_build_options(device_id, result_dir, *, derived="DerivedData"):
     # The test host needs its Siri/HealthKit entitlements. Disabling signing
     # entirely strips them; ad-hoc simulator signing needs no Apple identity.
     return ["-workspace", "LoopWorkspace.xcworkspace", "-destination",
-            f"platform=iOS Simulator,id={device_id}", "-derivedDataPath", str(result_dir / "DerivedData"),
+            f"platform=iOS Simulator,id={device_id}", "-derivedDataPath", str(result_dir / derived),
+            "-clonedSourcePackagesDirPath", str(result_dir / "SourcePackages"),
+            "-onlyUsePackageVersionsFromResolvedFile",
             "CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-", "CODE_SIGN_STYLE=Manual",
             "DEVELOPMENT_TEAM=", "PROVISIONING_PROFILE_SPECIFIER=", "PROVISIONING_PROFILE="]
 
@@ -301,15 +344,9 @@ def validation_simulator(root, result_dir):
         if not re.fullmatch(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", device_id):
             raise ValidationError("simctl create did not return a simulator UUID")
     try:
-        with phase(result_dir, "simulator-boot", timeout_s=300):
-            metadata = {"device_id": device_id, "runtime": runtime, "device_type": device_type}
-            (result_dir / "simulator.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-            print(f"Booting isolated validation simulator: {metadata}", flush=True)
-            with (result_dir / "simulator-boot.log").open("w", encoding="utf-8") as log:
-                boot = subprocess.run(["xcrun", "simctl", "bootstatus", device_id, "-b"],
-                                      cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=300)
-            if boot.returncode:
-                raise ValidationError(f"Validation simulator boot failed ({boot.returncode})")
+        metadata = {"device_id": device_id, "runtime": runtime, "device_type": device_type}
+        (result_dir / "simulator.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        record(result_dir, "simulator-create", "selected", **metadata)
         yield device_id
     finally:
         for action in ("shutdown", "delete"):
@@ -322,34 +359,89 @@ def validation_simulator(root, result_dir):
                 print(f"Simulator cleanup warning ({action}): {exc}", flush=True)
 
 
-def validate(root, build=False):
+def boot_simulator(root, result_dir, device_id):
+    with phase(result_dir, "simulator-boot", timeout_s=300):
+        with (result_dir / "simulator-boot.log").open("w", encoding="utf-8") as log:
+            boot = subprocess.run(["xcrun", "simctl", "bootstatus", device_id, "-b"],
+                                  cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=300)
+        if boot.returncode:
+            raise ValidationError(f"Validation simulator boot failed ({boot.returncode})")
+
+
+def validate(root, build=False, *, compare_stock=False):
+    if build and compare_stock:
+        raise ValidationError("Stock comparison is only available in standalone validation")
     if sys.platform != "darwin":
         raise ValidationError("Simulator Xcode validation requires the GitHub macOS runner")
     out = root / "artifacts"
     out.mkdir(exist_ok=True)
     result_dir = Path(tempfile.mkdtemp(prefix="replay-validation-", dir=out))
     with phase(result_dir, "preflight"):
-        config = prepare(root, apply=not build, require_applied=build)
+        config = prepare(root, apply=not (build or compare_stock), require_applied=build,
+                         require_clean=compare_stock)
         verify_dose_test_selectors(root)
         expected_xcode = xcode_path(root)
         if command(root, "xcode-select", "-p").stdout.strip() != expected_xcode:
             raise ValidationError("Validation must use the same Xcode as the release build")
     with validation_simulator(root, result_dir) as device_id:
-        validate_suites(root, config, expected_xcode, device_id, result_dir, save_tail=not build)
+        validate_suites(root, config, expected_xcode, device_id, result_dir,
+                        save_tail=not build, compare_stock=compare_stock)
 
 
-def validate_suites(root, config, expected_xcode, device_id, result_dir, *, save_tail=False):
+def build_test_plan(root, result_dir, scheme, stage, common, *, save_tail):
+    products = Path(common[common.index("-derivedDataPath") + 1]) / "Build/Products"
+    existing = set(products.glob("*.xctestrun"))
+    run_xcode(root, ["xcodebuild", "build-for-testing", "-scheme", scheme, *common],
+              result_dir, stage, save_tail=save_tail)
+    created = set(products.glob("*.xctestrun")) - existing
+    if len(created) != 1 or not next(iter(created)).is_file():
+        raise ValidationError(f"{stage}: expected one new xctestrun, found {len(created)}")
+    plan = created.pop()
+    record(result_dir, stage, "plan", scheme=scheme, file=plan.name)
+    return plan
+
+
+def compile_suites(root, config, device_id, result_dir, *, save_tail, compare_stock):
     common = simulator_build_options(device_id, result_dir)
+    lock = root / PACKAGE_LOCK
+    lock_hash = hashlib.sha256(lock.read_bytes()).hexdigest()
+    record(result_dir, "packages", "pinned", sha256=lock_hash)
+    run_xcode(root, ["xcodebuild", "-resolvePackageDependencies", "-scheme", EXPORT_SCHEME, *common],
+              result_dir, "packages", save_tail=save_tail)
+    if compare_stock:
+        # Same packages, scheme and destination. The unpatched test products
+        # are never passed to test-without-building or used by the app build.
+        stock = simulator_build_options(device_id, result_dir, derived="StockDerivedData")
+        build_test_plan(root, result_dir, EXPORT_SCHEME, "stock-export-build", stock, save_tail=save_tail)
+        with phase(result_dir, "apply-overlay"):
+            if prepare(root, apply=True, require_clean=True) != config:
+                raise ValidationError("Replay manifest changed during stock comparison")
+    plans = {
+        EXPORT_SCHEME: build_test_plan(root, result_dir, EXPORT_SCHEME, "export-build", common, save_tail=save_tail),
+        CORE_SCHEME: build_test_plan(root, result_dir, CORE_SCHEME, "core-build", common, save_tail=save_tail),
+    }
+    run_xcode(root, ["xcodebuild", "build", "-scheme", "Loop", *common], result_dir,
+              "simulator-build", save_tail=save_tail)
+    if hashlib.sha256(lock.read_bytes()).hexdigest() != lock_hash:
+        raise ValidationError("Package.resolved changed during validation")
+    return plans
+
+
+def validate_suites(root, config, expected_xcode, device_id, result_dir, *, save_tail=False, compare_stock=False):
+    plans = compile_suites(root, config, device_id, result_dir,
+                           save_tail=save_tail, compare_stock=compare_stock)
+    boot_simulator(root, result_dir, device_id)
     suites = [
-        ("NightscoutReplayValidation", "export", ["NightscoutServiceKitTests/ReplayCaptureTestCase"], 2),
-        ("ReplayCoreRegression", "dose-math", ["LoopKitTests/" + name for name in DOSE_MATH_CLASSES], 57),
-        ("ReplayCoreRegression", "persistence", ["LoopKitTests/StoredDosingDecisionCodableTests/testReplayPredictionEffectsCodable"], 1),
-        ("ReplayCoreRegression", "loop-dosing", ["LoopTests/LoopDataManagerDosingTests/" + name for name in LOOP_TESTS], len(LOOP_TESTS)),
+        (EXPORT_SCHEME, "export", ["NightscoutServiceKitTests/ReplayCaptureTestCase"], 2),
+        (CORE_SCHEME, "dose-math", ["LoopKitTests/" + name for name in DOSE_MATH_CLASSES], 57),
+        (CORE_SCHEME, "persistence", ["LoopKitTests/StoredDosingDecisionCodableTests/testReplayPredictionEffectsCodable"], 1),
+        (CORE_SCHEME, "loop-dosing", ["LoopTests/LoopDataManagerDosingTests/" + name for name in LOOP_TESTS], len(LOOP_TESTS)),
     ]
     summaries = {}
     for scheme, label, selected, minimum in suites:
         bundle = result_dir / f"{label}.xcresult"
-        args = ["xcodebuild", "test", "-scheme", scheme, *common,
+        args = ["xcodebuild", "test-without-building", "-xctestrun", str(plans[scheme]),
+                "-destination", f"platform=iOS Simulator,id={device_id}",
                 "-parallel-testing-enabled", "NO", "-resultBundlePath", str(bundle)]
         args.extend("-only-testing:" + test for test in selected)
         run_xcode(root, args, result_dir, label, save_tail=save_tail)
@@ -363,9 +455,8 @@ def validate_suites(root, config, expected_xcode, device_id, result_dir, *, save
             assert_test_summary(summary, minimum)
             record(result_dir, label, "verified", passed_tests=summary["passedTests"])
         summaries[label] = summary
-    run_xcode(root, ["xcodebuild", "build", "-scheme", "Loop", *common], result_dir,
-              "simulator-build", save_tail=save_tail)
     receipt = {"workspace_commit": command(root, "git", "rev-parse", "HEAD").stdout.strip(),
+               "stock_export_compiled": compare_stock,
                "patch_sha256": config["patch_sha256"], "xcode": expected_xcode,
                "schema_version": 7, "suites": summaries, "simulator_build_passed": True,
                "signing_mode": "ad-hoc-simulator-only", "distribution_signing": False}
@@ -376,12 +467,15 @@ def validate_suites(root, config, expected_xcode, device_id, result_dir, *, save
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "apply", "verify-applied", "xcode-path", "validate", "validate-build"])
+    parser.add_argument("--compare-stock", action="store_true", help="Compile unmodified export targets first")
     args = parser.parse_args()
+    if args.compare_stock and args.action != "validate":
+        parser.error("--compare-stock requires standalone validate")
     try:
         if args.action == "xcode-path":
             print(xcode_path(ROOT))
         elif args.action in ("validate", "validate-build"):
-            validate(ROOT, build=args.action == "validate-build")
+            validate(ROOT, build=args.action == "validate-build", compare_stock=args.compare_stock)
         else:
             prepare(ROOT, apply=args.action == "apply", require_applied=args.action == "verify-applied")
     except (ValidationError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:

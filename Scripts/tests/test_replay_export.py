@@ -18,6 +18,9 @@ class ReplayGuardTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        lock = self.root / replay.PACKAGE_LOCK
+        lock.parent.mkdir(parents=True)
+        lock.write_text("{}")
         (self.root / "patches").mkdir()
         (self.root / "fastlane").mkdir()
         (self.root / ".github/workflows").mkdir(parents=True)
@@ -231,6 +234,8 @@ class ReplayGuardTests(unittest.TestCase):
             with self.assertRaisesRegex(replay.ValidationError, "test failure"):
                 with replay.validation_simulator(self.root, self.root) as selected:
                     self.assertEqual(selected, device_id)
+                    run.assert_not_called()
+                    replay.boot_simulator(self.root, self.root, selected)
                     raise replay.ValidationError("test failure")
         self.assertEqual([call.args[0][2] for call in run.call_args_list], ["bootstatus", "shutdown", "delete"])
         self.assertTrue(all(device_id in call.args[0] for call in run.call_args_list))
@@ -242,7 +247,8 @@ class ReplayGuardTests(unittest.TestCase):
                 self.result(stdout=json.dumps(self.simulator_inventory())), self.result(stdout=device_id)]), \
              patch.object(replay.subprocess, "run", side_effect=[self.result(1), self.result(), self.result()]):
             with self.assertRaisesRegex(replay.ValidationError, "boot failed"):
-                with replay.validation_simulator(self.root, self.root):
+                with replay.validation_simulator(self.root, self.root) as selected:
+                    replay.boot_simulator(self.root, self.root, selected)
                     self.fail("Tests must not run after boot failure")
 
     def test_native_session_failure_cannot_create_validation_receipt(self):
@@ -284,7 +290,19 @@ class ReplayGuardTests(unittest.TestCase):
         return [self.result(stdout=json.dumps({"passedTests": count, "failedTests": 0, "skippedTests": 0}))
                 for count in (2, 57, 1, 16)]
 
+    def fake_xcode(self, root, args, result_dir, stage, *, save_tail):
+        if args[1] == "build-for-testing":
+            products = Path(args[args.index("-derivedDataPath") + 1]) / "Build/Products"
+            products.mkdir(parents=True, exist_ok=True)
+            (products / (args[args.index("-scheme") + 1] + ".xctestrun")).touch()
+
+    def mock_compiled_tests(self):
+        plans = {replay.EXPORT_SCHEME: "Export.xctestrun", replay.CORE_SCHEME: "Core.xctestrun"}
+        self.enterContext(patch.object(replay, "compile_suites", return_value=plans))
+        self.enterContext(patch.object(replay, "boot_simulator"))
+
     def test_hung_summary_stops_after_prior_suite_and_preserves_evidence(self):
+        self.mock_compiled_tests()
         with patch.object(replay, "run_xcode") as xcode, patch.object(
                 replay, "command", side_effect=[self.suite_results()[0], subprocess.TimeoutExpired("xcresulttool", 90)]) as cmd:
             with self.assertRaises(subprocess.TimeoutExpired):
@@ -297,6 +315,7 @@ class ReplayGuardTests(unittest.TestCase):
         self.assertFalse((self.root / "validation.json").exists())
 
     def test_invalid_summary_is_recorded_but_not_accepted(self):
+        self.mock_compiled_tests()
         for raw in ("not json", "null", '{"passedTests": 1, "failedTests": 0, "skippedTests": 0}'):
             with self.subTest(raw=raw), patch.object(replay, "run_xcode") as xcode, patch.object(
                     replay, "command", return_value=self.result(stdout=raw)):
@@ -307,26 +326,104 @@ class ReplayGuardTests(unittest.TestCase):
                 self.assertEqual(self.progress()[-1]["status"], "failed")
                 self.assertFalse((self.root / "validation.json").exists())
 
-    def test_all_tests_but_failed_build_never_create_receipt(self):
-        with patch.object(replay, "command", side_effect=self.suite_results()), patch.object(
-                replay, "run_xcode", side_effect=[None] * 4 + [subprocess.TimeoutExpired("xcodebuild", 720)]):
+    def test_failed_simulator_build_before_boot_never_creates_receipt(self):
+        def fail_build(*args, **kwargs):
+            if args[3] == "simulator-build":
+                raise subprocess.TimeoutExpired("xcodebuild", 720)
+            self.fake_xcode(*args, **kwargs)
+
+        with patch.object(replay, "boot_simulator") as boot, patch.object(
+                replay, "run_xcode", side_effect=fail_build):
             with self.assertRaises(subprocess.TimeoutExpired):
                 replay.validate_suites(self.root, self.config, "Xcode", "sim", self.root)
-        self.assertEqual(len(list(self.root.glob("*-summary.json"))), 4)
+        boot.assert_not_called()
+        self.assertFalse((self.root / "validation.json").exists())
+
+    def test_missing_stale_or_ambiguous_test_plan_prevents_boot(self):
+        products = self.root / "DerivedData/Build/Products"
+        products.mkdir(parents=True)
+        (products / "stale.xctestrun").touch()
+
+        def ambiguous(*args, **kwargs):
+            self.fake_xcode(*args, **kwargs)
+            if args[1][1] == "build-for-testing":
+                (products / "extra.xctestrun").touch()
+
+        for action in (None, ambiguous):
+            with patch.object(replay, "boot_simulator") as boot, patch.object(replay, "run_xcode", side_effect=action):
+                with self.assertRaisesRegex(replay.ValidationError, "one new xctestrun"):
+                    replay.validate_suites(self.root, self.config, "Xcode", "sim", self.root)
+                boot.assert_not_called()
+        self.assertFalse((self.root / "validation.json").exists())
+
+    def test_modified_package_lock_prevents_testing(self):
+        def change_lock(*args, **kwargs):
+            self.fake_xcode(*args, **kwargs)
+            (self.root / replay.PACKAGE_LOCK).write_text("different")
+
+        with patch.object(replay, "boot_simulator") as boot, patch.object(
+                replay, "run_xcode", side_effect=change_lock):
+            with self.assertRaisesRegex(replay.ValidationError, "Package.resolved changed"):
+                replay.validate_suites(self.root, self.config, "Xcode", "sim", self.root)
+            boot.assert_not_called()
+
+    def test_release_cannot_compare_stock(self):
+        with self.assertRaisesRegex(replay.ValidationError, "only available in standalone"):
+            replay.validate(self.root, build=True, compare_stock=True)
+
+    def test_stock_overlay_failure_blocks_patched_build_and_boot(self):
+        with patch.object(replay, "run_xcode", side_effect=self.fake_xcode) as xcode, \
+             patch.object(replay, "boot_simulator") as boot, \
+             patch.object(replay, "prepare", side_effect=replay.ValidationError("unclean")) as prepare:
+            with self.assertRaisesRegex(replay.ValidationError, "unclean"):
+                replay.validate_suites(self.root, self.config, "Xcode", "sim", self.root, compare_stock=True)
+        self.assertEqual([c.args[3] for c in xcode.call_args_list], ["packages", "stock-export-build"])
+        prepare.assert_called_once_with(self.root, apply=True, require_clean=True)
+        boot.assert_not_called()
         self.assertFalse((self.root / "validation.json").exists())
 
     def test_all_suites_and_simulator_build_required_for_complete_receipt(self):
+        stages = []
+
+        def stage(*args, **kwargs):
+            stages.append(args[3])
+            self.fake_xcode(*args, **kwargs)
+
         with patch.object(replay, "command", side_effect=self.suite_results() + [self.result(stdout="head")]), \
-             patch.object(replay, "run_xcode") as xcode:
-            replay.validate_suites(self.root, self.config, "Xcode", "sim", self.root, save_tail=True)
-        self.assertEqual([call.args[3] for call in xcode.call_args_list],
-                         ["export", "dose-math", "persistence", "loop-dosing", "simulator-build"])
+             patch.object(replay, "prepare", return_value=self.config) as prepare, \
+             patch.object(replay, "boot_simulator", side_effect=lambda *args: stages.append("boot")), \
+             patch.object(replay, "run_xcode", side_effect=stage) as xcode:
+            replay.validate_suites(self.root, self.config, "Xcode", "sim", self.root, save_tail=True, compare_stock=True)
+        self.assertEqual(stages, ["packages", "stock-export-build", "export-build", "core-build",
+                                  "simulator-build", "boot", "export", "dose-math", "persistence", "loop-dosing"])
+        prepare.assert_called_once_with(self.root, apply=True, require_clean=True)
+        commands = [c.args[1] for c in xcode.call_args_list]
+        self.assertEqual([a.replace("StockDerivedData", "DerivedData") for a in commands[1]], commands[2])
+        self.assertNotEqual(commands[1], commands[2])
+        for args, scheme in zip(commands[5:], [replay.EXPORT_SCHEME] + [replay.CORE_SCHEME] * 3):
+            self.assertEqual(args[1:3], ["test-without-building", "-xctestrun"])
+            self.assertEqual(Path(args[3]), self.root / "DerivedData/Build/Products" / (scheme + ".xctestrun"))
+            self.assertIn("platform=iOS Simulator,id=sim", args)
+            self.assertNotIn("-workspace", args)
+            self.assertTrue(any(a.startswith("-only-testing:") for a in args))
         self.assertTrue(all(call.kwargs["save_tail"] for call in xcode.call_args_list))
         receipt = json.loads((self.root / "validation.json").read_text())
         self.assertEqual(sum(s["passedTests"] for s in receipt["suites"].values()), 76)
         self.assertEqual(receipt["workspace_commit"], "head")
         self.assertTrue(receipt["simulator_build_passed"])
+        self.assertTrue(receipt["stock_export_compiled"])
         self.assertFalse(receipt["distribution_signing"])
+
+    def test_live_progress_does_not_read_environment_or_move_log_offset(self):
+        data = b"SwiftCompile normal arm64 Replay.swift\n    SECRET=test\n"
+        with tempfile.TemporaryFile() as log:
+            log.write(data)
+            log.flush()
+            log.seek(2)
+            with patch.object(replay.os, "pread", create=True, return_value=data):
+                self.assertEqual(replay.log_progress(log), {"log_bytes": len(data),
+                                 "activity": "SwiftCompile normal arm64 Replay.swift"})
+            self.assertEqual(log.tell(), 2)
 
     def test_progress_upload_precedes_diagnostics_and_fits_job_budget(self):
         source = (replay.ROOT / ".github/workflows/validate_replay_export.yml").read_text()

@@ -35,7 +35,7 @@ jobs:
     needs: static
     runs-on: xcode-27
     # Reserve time for the optional prior-run analysis and evidence uploads.
-    timeout-minutes: 140
+    timeout-minutes: 205
     steps:
       - uses: actions/checkout@v5
         timeout-minutes: 8
@@ -67,9 +67,11 @@ jobs:
           path: |
             prior-validation/**/*.diagnostics
             prior-validation/diagnostic-*.json
-      - name: Apply and validate Schema 7
-        timeout-minutes: 90
-        run: python3 Scripts/replay_export.py validate
+      - name: Compile before simulator boot and validate Schema 7
+        timeout-minutes: 155
+        # Plain manual runs compare the upstream and patched export builds.
+        # Pull requests, pushes and prior-run diagnostics skip the extra build.
+        run: python3 Scripts/replay_export.py validate ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostic_run_id == '' && '--compare-stock' || '' }}
       # Do not let a stalled xcresulttool export swallow the failure evidence.
       - name: Save progress before decoding diagnostic bundles
         if: always()
