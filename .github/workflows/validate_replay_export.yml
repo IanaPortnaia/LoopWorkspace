@@ -34,15 +34,19 @@ jobs:
     name: Compile and test without distribution signing
     needs: static
     runs-on: xcode-27
-    timeout-minutes: 120
+    # Reserve time for the optional prior-run analysis and evidence uploads.
+    timeout-minutes: 205
     steps:
       - uses: actions/checkout@v5
+        timeout-minutes: 8
         with:
           submodules: recursive
       - name: Select the same Xcode as both upstream build workflows
+        timeout-minutes: 2
         run: sudo xcode-select --switch "$(python3 Scripts/replay_export.py xcode-path)"
       - name: Download previous result bundles for diagnosis
         if: github.event_name == 'workflow_dispatch' && inputs.diagnostic_run_id != ''
+        timeout-minutes: 4
         uses: actions/download-artifact@v6
         with:
           name: replay-validation
@@ -55,6 +59,7 @@ jobs:
         run: python3 Scripts/replay_validation_diagnostics.py prior-validation
       - name: Upload previous-run diagnostics separately
         if: always() && github.event_name == 'workflow_dispatch' && inputs.diagnostic_run_id != ''
+        timeout-minutes: 3
         uses: actions/upload-artifact@v6
         with:
           name: prior-validation-diagnostics
@@ -62,20 +67,37 @@ jobs:
           path: |
             prior-validation/**/*.diagnostics
             prior-validation/diagnostic-*.json
-      - name: Apply and validate Schema 7
-        run: python3 Scripts/replay_export.py validate
+      - name: Compile before simulator boot and validate Schema 7
+        timeout-minutes: 155
+        # Plain manual runs compare the upstream and patched export builds.
+        # Pull requests, pushes and prior-run diagnostics skip the extra build.
+        run: python3 Scripts/replay_export.py validate ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostic_run_id == '' && '--compare-stock' || '' }}
+      # Do not let a stalled xcresulttool export swallow the failure evidence.
+      - name: Save progress before decoding diagnostic bundles
+        if: always()
+        timeout-minutes: 3
+        uses: actions/upload-artifact@v6
+        with:
+          name: replay-progress
+          if-no-files-found: warn
+          path: |
+            artifacts/replay-validation-*/progress.jsonl
+            artifacts/replay-validation-*/*.log
+            artifacts/replay-validation-*/*.json
       - name: Export test-session diagnostics even on failure
         if: always()
-        timeout-minutes: 15
+        timeout-minutes: 10
         run: python3 Scripts/replay_validation_diagnostics.py artifacts
       - name: Upload validation summaries
         if: always()
+        timeout-minutes: 6
         uses: actions/upload-artifact@v6
         with:
           name: replay-validation
           if-no-files-found: warn
           path: |
             artifacts/replay-validation-*/*.xcresult
+            artifacts/replay-validation-*/progress.jsonl
             artifacts/replay-validation-*/validation.json
             artifacts/replay-validation-*/*.json
             artifacts/replay-validation-*/*.log

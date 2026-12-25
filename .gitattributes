@@ -1,2 +1,5 @@
 patches/*.patch text eol=lf whitespace=-blank-at-eol
 replay-export/archive/*.patch text eol=lf whitespace=-blank-at-eol
+Scripts/check_certificates.sh text eol=lf
+Scripts/signing_preflight.sh text eol=lf
+Scripts/validate_fastlane_secrets.sh text eol=lf

@@ -45,11 +45,39 @@ disable the guard or build without the export to bypass such a failure.
 - The obsolete Schema 5 patch is kept outside the active patch directory under
   `replay-export/archive/`. It is never applied on top of Schema 7.
 
-The upstream manual/automatic build workflows are intentionally unmodified.
+The two build workflows share a single-Mac release sequence (see below).
 Their Xcode path is read by validation, not copied into a separate pinned version.
 Both must select the same Xcode. The original integration used Xcode 26.5;
 the reviewed v3.14.13 update selects Xcode 27.1 on `xcode-27`. Standalone native
 validation uses the same runner label. Guard tests reject runner-label drift.
+
+## Single-Mac builds (3.14.15)
+
+The normal Build Loop and legacy Phasing Out entry points retain their original
+triggers. Linux checks access, handles optional sync and pins the run SHA (or
+the local target commit after syncing new commits). Only a due build checks
+private Match-Secrets storage and requests one Mac. The checkout must match the
+pinned SHA. A re-run that performs another upstream sync may select a new SHA.
+
+On that Mac the build verifies the workspace, applies and verifies the Schema 7
+patch, installs dependencies and validates Fastlane secrets and certificates.
+The same scripts are used by standalone maintenance. A read-only Match error
+for an absent or expired identity may proceed to certificate setup. Other
+validation errors stop the build. A fresh certificate status is mandatory;
+a failed Match operation alone never enables revocation. Keep FORCE_NUKE_CERTS
+off unless deliberately replacing distribution credentials for the entire team.
+The existing ENABLE_NUKE_CERTS policy still governs required renewal.
+
+Preflight uses a separate, non-default temporary keychain. Cleanup is required
+before the unchanged Fastlane build lane, which runs the native tests and
+simulator build before distribution signing and archiving. There is no fallback
+or automatic retry. TestFlight upload depends on a successful archive.
+
+Before merging a workflow change, run Validate Replay Export on the exact
+branch (enable it first if disabled). Check all four suite summaries and the
+simulator build receipt. This does not test Apple credentials or release upload:
+the first separately authorized release is the end-to-end signing check.
+Do not use a signed build as a substitute for standalone validation.
 
 ## v3.14.13 Compatibility Maintenance
 
@@ -83,6 +111,74 @@ The optional manual workflow input `diagnostic_run_id` also retrieves an earlier
 run's bundles for diagnosis on macOS, with those artifacts kept separate from
 current-run receipts. This is runner isolation and observability, not a proven
 fix for the timeout until native validation succeeds.
+
+## Diagnosing a stalled native run
+
+The 2026-12-24 validation of PR #7 (51513971106) acquired a Mac but hit
+the two-hour job limit during validation. No native bundle was published.
+Neither a particular hung suite nor an assertion failure could be identified.
+
+The standalone workflow now uploads `replay-progress` **before** attempting
+full diagnostics. Read `progress.jsonl` in order: the Xcode command and
+summary check are separate stages. A command exit alone does not establish
+test coverage. Look for a passed simulator build, each suite's `verified`
+count and its summary JSON. Every 30 seconds the standalone validator reports
+the Xcode log size and latest recognized activity if available. Events include
+load averages, logical CPU count and free disk space on macOS. The standalone
+validator saves the last 128 KiB of each Xcode command's output on exit.
+The release lane does not create these log copies.
+
+Run 51728553008 reached the old combined export command after boot, then
+timed out. That command included compilation, so the timeout alone did not
+establish that a test started. Now validation creates a fresh device but
+defers explicit boot until package resolution, both test compilations and
+the Loop simulator app build have succeeded. Each test scheme must produce
+one fresh xctestrun in the patched build directory. All four selections run
+with test-without-building, the same simulator UUID and parallel tests off.
+The minimum passed counts remain 2 export, 57 dose math, 1 persistence and
+16 Loop dosing. Skips, failures and missing summaries still fail validation.
+
+A plain manual dispatch (`validate --compare-stock`) also compiles the export
+scheme on clean upstream submodules before applying and verifying the patch.
+It uses the same Mac, Xcode, locked packages, simulator and scheme with
+separate DerivedData. The stock plan is never executed. This compares the
+Swift overlay, not stock release CI or device behavior. A stall in the stock
+build precedes patch application. A slowdown only after patching warrants
+checking the specific compile activity, not inferring causation from one
+timing pair: the second build can benefit from warmed caches. A stall after
+boot is no longer confounded with the cold workspace build. Only standalone
+validation can request this comparison; release still requires a fully
+applied overlay at entry.
+
+Command limits in minutes: packages 12, stock and patched export builds 25
+each, core build 20, app build 12, export tests 8, dose math 12, persistence 6,
+Loop dosing 12. Decoding each summary is capped at 90 seconds. Timeouts fail
+the run without retries or a success receipt. These limits do not change
+XCTest waits. The standalone step has a 155-minute limit inside a 205-minute job that
+also budgets for checkout, optional prior-run analysis, cleanup and uploads.
+Runner loss can still prevent artifact publication. The existing
+`replay-validation` artifact remains the source for full bundle diagnosis.
+Partial progress never substitutes for the matching `validation.json`.
+
+## Separate runtime concern: capture latency
+
+On the v3.14.15 baseline, LoopDataManager.loop calls update(for: .loop)
+before enactRecommendedAutomaticDose and finishLoop. When a new prediction
+is needed, the overlay adds normalized dose and carb status reads followed
+by an unbounded updateGroup wait **before** the recommendation calculation.
+An error callback leaves the group, but a delayed or missing callback could
+delay the decision. The export unit tests use constructed decisions, not this
+live path. Compilation timings cannot validate runtime behavior.
+
+Treat isolation as separate work. Prefer taking immutable inputs already
+available to the decision and enriching a separate export asynchronously
+without delaying enactment or core persistence. Bind the snapshot and any
+optional enrichment to that decision's identifier and cutoff. Mark unavailable
+inputs explicitly rather than substituting later records. Do not just shorten
+the wait: the current callbacks mutate shared manager properties and could
+write stale data into a later cycle. Before changing the overlay, test delayed,
+missing, failed, and out-of-order completions and compare recommendations,
+enactment order, core storage and export provenance with unmodified Loop.
 
 ## Local Checks
 

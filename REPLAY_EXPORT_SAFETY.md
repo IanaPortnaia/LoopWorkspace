@@ -50,11 +50,13 @@ The validator requires:
 The test gate rejects zero, missing, skipped or failed required tests. It does not
 retry a failed test until it happens to pass. Both upstream release workflows
 invoke the same guarded Fastlane build lane. Signing/archive work inside that
-lane cannot begin after a validation failure. Earlier certificate-maintenance
-jobs in upstream workflows are unchanged.
+lane cannot begin after a validation failure. The single-Mac workflow checks
+the patch before certificate maintenance. Maintenance can still provision or
+renew certificates before native tests, as in the original job sequence. Its
+temporary keychain is removed before the guarded build lane.
 
-Validation runs on every pull request and main update, with no distribution
-credentials. A release build repeats the validation rather than trusting a green
+When enabled, standalone validation runs on pull requests and main updates, with
+no distribution credentials. A release build repeats validation rather than trusting a green
 check from a different commit or toolchain. Existing protected historical replay
 datasets are not modified by this repository migration.
 
